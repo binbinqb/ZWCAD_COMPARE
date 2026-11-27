@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+build_async_check/
+build_out*/
+*.user
+*.suo
+*.dwg
+*.dxf
+*.bak
+/CoverageReplay/Fixtures/
+/PROJECT_ANALYSIS.md
+/DXFDIFFUI对比插件说明.pdf
