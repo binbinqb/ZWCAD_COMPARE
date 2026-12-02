@@ -364,11 +364,12 @@ namespace DxfDiffPlugin
                 Progress<DiffProgressInfo> progress = new Progress<DiffProgressInfo>(OnCompareProgress);
                 bool useAi = ReferenceEquals(sender, _aiCompareButton);
                 string reviewStatus = string.Empty;
-                List<EntitySnapshot> oldItems = DiffSession.ReadDrawing(oldDoc, token, progress, "正在读取旧图…", 0, 25);
-                List<EntitySnapshot> newItems = DiffSession.ReadDrawing(newDoc, token, progress, "正在读取新图…", 25, 50);
+                List<EntitySnapshot> oldItems = DiffSession.ReadDrawing(oldDoc, token, progress, "正在读取旧图…", 0, 25, out var oldExtraction);
+                List<EntitySnapshot> newItems = DiffSession.ReadDrawing(newDoc, token, progress, "正在读取新图…", 25, 50, out var newExtraction);
                 SetStatus("正在对齐图纸…");
                 var analysis = await Task.Run(() => DrawingComparison.Analyze(oldItems, newItems, token, registrationOptions), token);
-                DiffResult result = await Task.Run(() => analysis.Result(token), token);
+                DiffResult result = (await Task.Run(() => analysis.Result(token), token))
+                    .WithExtraction(oldExtraction, newExtraction);
                 token.ThrowIfCancellationRequested();
                 if (!CanDisplayResult(oldDoc, newDoc))
                 {
@@ -380,7 +381,8 @@ namespace DxfDiffPlugin
                     _locateButton.Enabled = true;
                     _filterCombo.Enabled = true;
                     reviewStatus = await Task.Run(() => analysis.ReviewAsync(progress, token), token);
-                    result = await Task.Run(() => analysis.Result(token), token);
+                    result = (await Task.Run(() => analysis.Result(token), token))
+                        .WithExtraction(oldExtraction, newExtraction);
                     token.ThrowIfCancellationRequested();
                     if (!CanDisplayResult(oldDoc, newDoc))
                     {
@@ -398,7 +400,7 @@ namespace DxfDiffPlugin
                         result.RemovedCount,
                         result.OldSignatureCount,
                         result.NewSignatureCount
-                    )
+                    ) + " " + result.ExtractionSummary
                 );
             }
             catch (OperationCanceledException)
@@ -445,6 +447,8 @@ namespace DxfDiffPlugin
             return false;
         }
 
+        private DiffResult _currentResult;
+
         private void ShowResult(Document oldDoc, Document newDoc, DiffResult result)
         {
             _currentOldDocument = oldDoc;
@@ -452,11 +456,15 @@ namespace DxfDiffPlugin
             _allDiffItems.Clear();
             _allDiffItems.AddRange(result.Items);
             UpdateRegistration(result.Registration);
+            _currentResult = result;
+            _registrationLabel.Text += " " + result.ExtractionSummary;
+            _registrationToolTip.SetToolTip(_registrationLabel, _registrationLabel.Text);
             ApplyFilter();
         }
 
         private void UpdateRegistration(string value)
         {
+            _currentResult = default;
             _currentRegistration = value;
             _registrationLabel.Text = value ?? "";
             _registrationToolTip.SetToolTip(_registrationLabel, value ?? "");
@@ -489,7 +497,8 @@ namespace DxfDiffPlugin
 
                 try
                 {
-                    DiffExport.WriteCsv(dialog.FileName, _allDiffItems, oldName, newName, _currentRegistration);
+                    DiffExport.WriteCsv(dialog.FileName, _allDiffItems, oldName, newName, _currentRegistration,
+                        _currentResult.OldExtraction, _currentResult.NewExtraction);
                     SetStatus($"已导出 {_allDiffItems.Count} 条差异：{dialog.FileName}");
                 }
                 catch (Exception ex)

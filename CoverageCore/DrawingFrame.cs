@@ -3,10 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
-using ZwSoft.ZwCAD.DatabaseServices;
 using System.Threading;
 
-namespace DxfDiffPlugin
+namespace SmartCad.Coverage
 {
     internal sealed class DrawingFrame
     {
@@ -38,10 +37,10 @@ namespace DxfDiffPlugin
         private static int ZoneAxis(double value, double min, double span) =>
             Math.Max(0, Math.Min(2, (int)Math.Floor(3 * (value - min) / span)));
 
-        internal bool IsBoundary(EntitySnapshot item)
+        internal bool IsBoundary(IFrameEntity item)
         {
-            var min = item.Extents.MinPoint;
-            var max = item.Extents.MaxPoint;
+            var min = item.FrameBounds.MinPoint;
+            var max = item.FrameBounds.MaxPoint;
             if (item.IsRectangularOutline || item.Kind == "INSERT")
             {
                 return OnEdge(min.X, Left) && OnEdge(min.Y, Bottom) && OnEdge(max.X, Right) && OnEdge(max.Y, Top);
@@ -64,7 +63,7 @@ namespace DxfDiffPlugin
         internal bool HasSameSize(DrawingFrame other) =>
             IsClose(Width, other.Width) && IsClose(Height, other.Height);
 
-        internal static bool TryFindPair(List<EntitySnapshot> oldItems, List<EntitySnapshot> newItems,
+        internal static bool TryFindPair(IReadOnlyList<IFrameEntity> oldItems, IReadOnlyList<IFrameEntity> newItems,
             CancellationToken token, out DrawingFrame before, out DrawingFrame after)
         {
             var oldFrames = Find(oldItems, token, true);
@@ -76,7 +75,7 @@ namespace DxfDiffPlugin
                 && string.Equals(before.Block, after.Block, StringComparison.OrdinalIgnoreCase);
         }
 
-        internal static List<DrawingFrame> FindIndependent(List<EntitySnapshot> items, CancellationToken token)
+        internal static List<DrawingFrame> FindIndependent(IReadOnlyList<IFrameEntity> items, CancellationToken token)
         {
             var result = new List<DrawingFrame>();
             var outlines = Find(items, token, false);
@@ -99,21 +98,33 @@ namespace DxfDiffPlugin
             return result.OrderBy(frame => frame.Left).ThenByDescending(frame => frame.Top).ToList();
         }
 
-        internal bool Contains(EntitySnapshot item)
+        internal bool Contains(IFrameEntity item)
         {
             double margin = Math.Max(Tolerance, Math.Max(Width, Height) * 0.0001);
-            var min = item.Extents.MinPoint;
-            var max = item.Extents.MaxPoint;
+            var min = item.FrameBounds.MinPoint;
+            var max = item.FrameBounds.MaxPoint;
             return min.X >= Left - margin && max.X <= Right + margin &&
                 min.Y >= Bottom - margin && max.Y <= Top + margin &&
                 Math.Abs(min.Z - Z) <= Tolerance && Math.Abs(max.Z - Z) <= Tolerance;
+        }
+
+        internal static int FindOwner(IFrameEntity item, IReadOnlyList<DrawingFrame> frames)
+        {
+            int owner = -1;
+            for (int index = 0; index < frames.Count; index++)
+            {
+                if (!frames[index].Contains(item)) continue;
+                if (owner >= 0) return -1;
+                owner = index;
+            }
+            return owner;
         }
 
         private static readonly Regex SizeValue = new Regex(@"^A[0-4]$", RegexOptions.CultureInvariant);
         private static readonly Regex SizeField = new Regex(@"^(?:图幅(?:SIZE)?|SHEETSIZE|PAPERSIZE|SIZE)[:=]?(A[0-4])?$",
             RegexOptions.CultureInvariant);
 
-        internal string ReadSheetSize(List<EntitySnapshot> items, CancellationToken token)
+        internal string ReadSheetSize(IReadOnlyList<IFrameEntity> items, CancellationToken token)
         {
             var text = new List<(string Value, double X, double Y)>();
             var sizes = new HashSet<string>(StringComparer.Ordinal);
@@ -121,7 +132,7 @@ namespace DxfDiffPlugin
             bool InTitleArea(double x, double y) => x >= Left + Width * 0.55 && x <= Right + Tolerance
                 && y >= Bottom - Tolerance && y <= Bottom + Height * 0.35;
 
-            void ReadText(string value, Extents3d bounds)
+            void ReadText(string value, FrameBounds bounds)
             {
                 double x = (bounds.MinPoint.X + bounds.MaxPoint.X) / 2;
                 double y = (bounds.MinPoint.Y + bounds.MaxPoint.Y) / 2;
@@ -131,16 +142,12 @@ namespace DxfDiffPlugin
                 if (SizeValue.IsMatch(key) || SizeField.IsMatch(key)) text.Add((key, x, y));
             }
 
-            foreach (EntitySnapshot item in items)
+            foreach (IFrameEntity item in items)
             {
                 token.ThrowIfCancellationRequested();
-                if (item.IsText) ReadText(item.TextValue, item.Extents);
-                if (item.ExpandedBlock != null)
-                    foreach (EntitySnapshot member in item.ExpandedBlock)
-                        if (member.IsText) ReadText(member.TextValue, member.Extents);
-                if (item.Table?.Cells != null)
-                    foreach (TableCellValue cell in item.Table.Cells.SelectMany(row => row))
-                        if (cell?.Bounds is Extents3d bounds) ReadText(cell.Text, bounds);
+                if (item.FrameText != null) ReadText(item.FrameText, item.FrameBounds);
+                foreach (var label in item.EmbeddedFrameText())
+                    ReadText(label.Text, label.FrameBounds);
                 if (item.BlockAttributes == null) continue;
                 foreach (string attribute in item.BlockAttributes.Split('\n'))
                 {
@@ -179,16 +186,16 @@ namespace DxfDiffPlugin
             Right - other.Left > Tolerance && other.Right - Left > Tolerance
             && Top - other.Bottom > Tolerance && other.Top - Bottom > Tolerance && Math.Abs(Z - other.Z) <= Tolerance;
 
-        private static List<DrawingFrame> Find(List<EntitySnapshot> items, CancellationToken token, bool singleSheet)
+        private static List<DrawingFrame> Find(IReadOnlyList<IFrameEntity> items, CancellationToken token, bool singleSheet)
         {
             var candidates = new List<DrawingFrame>();
             var horizontal = new List<Side>();
             var vertical = new List<Side>();
-            foreach (EntitySnapshot item in items)
+            foreach (IFrameEntity item in items)
             {
                 token.ThrowIfCancellationRequested();
-                var min = item.Extents.MinPoint;
-                var max = item.Extents.MaxPoint;
+                var min = item.FrameBounds.MinPoint;
+                var max = item.FrameBounds.MaxPoint;
                 double width = max.X - min.X;
                 double height = max.Y - min.Y;
                 // An INSERT can be a complete sheet or frame. Require the same block signature in both drawings.
@@ -235,7 +242,7 @@ namespace DxfDiffPlugin
                 .Take(FrameSearchLimit).Where(candidate => !singleSheet || CoversSheet(candidate, items, token)).ToList();
         }
 
-        private static bool CoversSheet(DrawingFrame candidate, List<EntitySnapshot> items, CancellationToken token)
+        private static bool CoversSheet(DrawingFrame candidate, IReadOnlyList<IFrameEntity> items, CancellationToken token)
         {
             int inside = 0;
             int required = (int)Math.Ceiling(items.Count * 0.70);
@@ -243,8 +250,8 @@ namespace DxfDiffPlugin
             for (int index = 0; index < items.Count; index++)
             {
                 if ((index & 127) == 0) token.ThrowIfCancellationRequested();
-                var min = items[index].Extents.MinPoint;
-                var max = items[index].Extents.MaxPoint;
+                var min = items[index].FrameBounds.MinPoint;
+                var max = items[index].FrameBounds.MaxPoint;
                 double x = (min.X + max.X) * 0.5;
                 double y = (min.Y + max.Y) * 0.5;
                 if (x >= candidate.Left - margin && x <= candidate.Right + margin

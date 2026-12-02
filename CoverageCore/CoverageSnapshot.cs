@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.Serialization.Json;
@@ -18,7 +19,9 @@ namespace SmartCad.Coverage
         public List<SourceEntity> NewEntities { get; set; }
         public Dictionary<string, int> OldUnsupported { get; set; }
         public Dictionary<string, int> NewUnsupported { get; set; }
-        public double Tolerance { get; set; } = 0.002;
+        public ExtractionCoverage OldExtraction { get; set; }
+        public ExtractionCoverage NewExtraction { get; set; }
+        public double Tolerance { get; set; } = TolerancePolicy.Coverage;
         public List<LinearSegment> Segments { get; set; } = new List<LinearSegment>();
         public List<CircularSegment> Arcs { get; set; } = new List<CircularSegment>();
 
@@ -29,12 +32,14 @@ namespace SmartCad.Coverage
 
         public static CoverageSnapshot Read(Stream stream)
         {
-            var snapshot = (CoverageSnapshot)Serializer(typeof(CoverageSnapshot)).ReadObject(stream);
+            var snapshot = ReadJson<CoverageSnapshot>(stream);
             if (snapshot == null || snapshot.SchemaVersion != 1 || snapshot.Segments == null ||
                 double.IsNaN(snapshot.Tolerance) || double.IsInfinity(snapshot.Tolerance) || snapshot.Tolerance <= 0)
                 throw new InvalidDataException("Unsupported or incomplete coverage snapshot.");
             return snapshot;
         }
+
+        internal static T ReadJson<T>(Stream stream) => (T)Serializer(typeof(T)).ReadObject(stream);
 
         private static DataContractJsonSerializer Serializer(System.Type type) =>
             new DataContractJsonSerializer(type, new DataContractJsonSerializerSettings
@@ -44,12 +49,18 @@ namespace SmartCad.Coverage
             });
     }
 
-    public sealed class SourceEntity
+    public sealed class SourceEntity : IFrameEntity, IRegistrationEntity
     {
         public string Handle { get; set; }
         public string Kind { get; set; }
         public string Layer { get; set; }
         public double[] BasePoint { get; set; }
+        public double[] Bounds { get; set; }
+        public bool IsRectangularOutline { get; set; }
+        public string CoverageStyle { get; set; }
+        public string TextFormat { get; set; }
+        public Dictionary<string, string> Properties { get; set; }
+        public Dictionary<string, string> LayerDisplay { get; set; }
         public double[] Direction { get; set; }
         public double[][] Vertices { get; set; }
         public bool Closed { get; set; }
@@ -76,6 +87,31 @@ namespace SmartCad.Coverage
         public string[][] TableText { get; set; }
         public string[][] TableMerges { get; set; }
         public string TableIssue { get; set; }
+        public double BlockScaleX { get; set; }
+
+        double IRegistrationEntity.X => BasePoint[0];
+        double IRegistrationEntity.Y => BasePoint[1];
+        double IRegistrationEntity.Z => BasePoint[2];
+        double IRegistrationEntity.LineDx => Direction?[0] ?? 0;
+        double IRegistrationEntity.LineDy => Direction?[1] ?? 0;
+        double IRegistrationEntity.LineDz => Direction?[2] ?? 0;
+        string IRegistrationEntity.TextValue => VisibleText;
+        bool IRegistrationEntity.IsText => VisibleText != null;
+        string IRegistrationEntity.BlockName => BlockDefinitionName;
+        bool IRegistrationEntity.CanAnchorRegistration =>
+            Kind != "TABLE" && !Kind.EndsWith("DIMENSION", System.StringComparison.Ordinal);
+        (double X, double Y, double Z, double Bulge)[] IRegistrationEntity.Vertices =>
+            Vertices?.Select(v => (v[0], v[1], v[2], v[3])).ToArray();
+
+        public List<FrameLabel> EmbeddedLabels { get; set; }
+
+        FrameBounds IFrameEntity.FrameBounds =>
+            new FrameBounds(Bounds[0], Bounds[1], Bounds[2], Bounds[3], Bounds[4], Bounds[5]);
+        string IFrameEntity.FrameText => VisibleText;
+        double IFrameEntity.X => BasePoint[0];
+        double IFrameEntity.Y => BasePoint[1];
+        IEnumerable<FrameLabel> IFrameEntity.EmbeddedFrameText() =>
+            (IEnumerable<FrameLabel>)EmbeddedLabels ?? System.Array.Empty<FrameLabel>();
     }
 
     public sealed class CircularSegment

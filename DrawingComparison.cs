@@ -4,12 +4,13 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using SmartCad.Coverage;
+using Page = SmartCad.Coverage.FramePairing<DxfDiffPlugin.EntitySnapshot>.Page;
+using Pairing = SmartCad.Coverage.FramePairing<DxfDiffPlugin.EntitySnapshot>;
 
 namespace DxfDiffPlugin
 {
     internal sealed class DrawingComparison
     {
-        private const double PairMargin = 0.075;
         private const double CoordinateTolerance = 0.002;
         private readonly List<AreaComparison> _areas;
         private readonly List<DiffItem> _pageRows;
@@ -38,28 +39,6 @@ namespace DxfDiffPlugin
             internal int NewCount;
         }
 
-        private sealed class Page
-        {
-            internal int Number;
-            internal string DrawingNumber;
-            internal string SheetSize;
-            internal DrawingFrame Frame;
-            internal readonly List<EntitySnapshot> Items = new List<EntitySnapshot>();
-            internal Dictionary<string, int> Features;
-
-            internal string Label => "图框 " + Number + (DrawingNumber == null ? "" : " [" + DrawingNumber + "]");
-        }
-
-        private sealed class Candidate
-        {
-            internal Page Old;
-            internal Page New;
-            internal double Score;
-            internal int Common;
-            internal bool SameNumber;
-            internal bool ConflictingNumber;
-        }
-
         internal static DrawingComparison Analyze(List<EntitySnapshot> before, List<EntitySnapshot> after,
             CancellationToken token, RegistrationOptions options = default)
         {
@@ -67,16 +46,19 @@ namespace DxfDiffPlugin
             List<DrawingFrame> newFrames = DrawingFrame.FindIndependent(after, token);
             if (oldFrames.Count == 1 && newFrames.Count == 1)
             {
-                Page oldPage = Assign(before, oldFrames, token, out _).Single();
-                Page newPage = Assign(after, newFrames, token, out _).Single();
+                Page oldPage = Pairing.Assign(before, oldFrames, token, out var singleOldOutside).Single();
+                Page newPage = Pairing.Assign(after, newFrames, token, out var singleNewOutside).Single();
                 if (oldPage.SheetSize != null || newPage.SheetSize != null)
                 {
                     bool scoped = oldPage.SheetSize != null && newPage.SheetSize != null;
                     AreaComparison area = CompareArea(scoped ? "图框内" : "整图", scoped ? oldPage.Items : before,
-                        scoped ? newPage.Items : after, token, options, StableFramePair(oldPage, newPage));
+                        scoped ? newPage.Items : after, token, options, Pairing.StableFramePair(oldPage, newPage));
                     var sheetRows = new List<DiffItem>();
                     AddSheetSizeRow(sheetRows, oldPage, newPage);
-                    return new DrawingComparison(new List<AreaComparison> { area }, sheetRows, before.Count, after.Count,
+                    var singleAreas = new List<AreaComparison> { area };
+                    if (scoped)
+                        AddOutsideArea(singleAreas, singleOldOutside, singleNewOutside, token);
+                    return new DrawingComparison(singleAreas, sheetRows, before.Count, after.Count,
                         "标题栏图幅 " + SheetSizeTransition(oldPage, newPage) + (scoped ? " | 按各自图框比对" : " | 整图比对"));
                 }
             }
@@ -91,26 +73,23 @@ namespace DxfDiffPlugin
                 }, new List<DiffItem>(), before.Count, after.Count, fallback);
             }
 
-            List<Page> oldPages = Assign(before, oldFrames, token, out var oldOutside);
-            List<Page> newPages = Assign(after, newFrames, token, out var newOutside);
+            List<Page> oldPages = Pairing.Assign(before, oldFrames, token, out var oldOutside);
+            List<Page> newPages = Pairing.Assign(after, newFrames, token, out var newOutside);
             var areas = new List<AreaComparison>();
             var rows = new List<DiffItem>();
-            var candidates = FindCandidates(oldPages, newPages, token);
+            var candidates = Pairing.FindCandidates(oldPages, newPages, token);
             var byOld = candidates.ToLookup(candidate => candidate.Old);
             var byNew = candidates.ToLookup(candidate => candidate.New);
             var pairedOld = new HashSet<Page>();
             var pairedNew = new HashSet<Page>();
-            foreach (Page page in newPages)
+            foreach (var best in Pairing.MutualMatches(newPages, candidates, token))
             {
-                token.ThrowIfCancellationRequested();
-                Candidate best = ClearBest(byNew[page]);
-                if (best == null || !ReferenceEquals(ClearBest(byOld[best.Old]), best)) continue;
                 pairedOld.Add(best.Old);
                 pairedNew.Add(best.New);
                 AddSheetSizeRow(rows, best.Old, best.New);
                 string name = "旧" + best.Old.Label + " → 新" + best.New.Label;
                 var area = CompareArea(name, best.Old.Items, best.New.Items, token, options,
-                    StableFramePair(best.Old, best.New));
+                    Pairing.StableFramePair(best.Old, best.New));
                 area.OldPage = best.Old;
                 area.NewPage = best.New;
                 area.Evidence = "共有特征 " + best.Common + (best.SameNumber ? "，显式图号一致" : "");
@@ -130,23 +109,19 @@ namespace DxfDiffPlugin
                     eligible.Length == 0 ? "删除图框" : "旧图框配对待复核",
                     eligible.Length == 0 ? "" : "新图候选：" + string.Join("、", eligible.Select(candidate => candidate.New.Label))));
             }
-            if ((oldOutside.Count > 0 || newOutside.Count > 0)
-                && (oldPages.Any(page => page.SheetSize == null) || newPages.Any(page => page.SheetSize == null)))
-                // Background objects must not inherit the relocation of any individual page.
-                areas.Add(CompareArea("图框外", oldOutside, newOutside, token, new RegistrationOptions(true)));
+            AddOutsideArea(areas, oldOutside, newOutside, token);
             string summary = $"多图框 | 旧 {oldPages.Count} 框，新 {newPages.Count} 框，配对 {pairedNew.Count} 框"
                 + $" | 新增 {rows.Count(row => row.ChangeType == "Added")}，删除 {rows.Count(row => row.ChangeType == "Removed")}"
                 + $"，待复核 {rows.Count(row => row.ChangeType == "Pending")}";
             return new DrawingComparison(areas, rows, before.Count, after.Count, summary);
         }
 
-        private static (DrawingFrame Old, DrawingFrame New)? StableFramePair(Page before, Page after)
+        private static void AddOutsideArea(List<AreaComparison> areas, List<EntitySnapshot> before,
+            List<EntitySnapshot> after, CancellationToken token)
         {
-            if (before.SheetSize == null || before.SheetSize != after.SheetSize
-                || !before.Frame.HasSameSize(after.Frame)
-                || (before.DrawingNumber != null && after.DrawingNumber != null && before.DrawingNumber != after.DrawingNumber))
-                return null;
-            return (before.Frame, after.Frame);
+            // Background objects must not inherit the relocation of any individual page.
+            if (before.Count > 0 || after.Count > 0)
+                areas.Add(CompareArea("图框外", before, after, token, new RegistrationOptions(true)));
         }
 
         private static AreaComparison CompareArea(string name, List<EntitySnapshot> oldItems, List<EntitySnapshot> newItems,
@@ -155,84 +130,6 @@ namespace DxfDiffPlugin
             Name = name, OldCount = oldItems.Count, NewCount = newItems.Count,
             Diff = AlignedDiff.Analyze(oldItems, newItems, token, options, framePair)
         };
-
-        private static List<Page> Assign(List<EntitySnapshot> items, List<DrawingFrame> frames,
-            CancellationToken token, out List<EntitySnapshot> outside)
-        {
-            var pages = frames.Select((frame, index) => new Page { Frame = frame, Number = index + 1 }).ToList();
-            outside = new List<EntitySnapshot>();
-            foreach (EntitySnapshot item in items)
-            {
-                token.ThrowIfCancellationRequested();
-                var containing = pages.Where(page => page.Frame.Contains(item)).Take(2).ToArray();
-                if (containing.Length == 1) containing[0].Items.Add(item);
-                else outside.Add(item);
-            }
-            foreach (Page page in pages)
-            {
-                page.SheetSize = page.Frame.ReadSheetSize(page.Items, token);
-                var numbers = page.Items.Where(item => item.IsText)
-                    .Select(item => InlineDrawingNumber(item.TextValue)).Where(number => number != null)
-                    .Distinct(StringComparer.Ordinal).Take(2).ToArray();
-                page.DrawingNumber = numbers.Length == 1 ? numbers[0] : null;
-                page.Features = page.Items.Where(item => !page.Frame.IsBoundary(item)
-                    && !string.IsNullOrWhiteSpace(item.Shape))
-                    .GroupBy(item => FormattableString.Invariant(
-                        $"{item.Kind}|{item.Layer}|{item.Shape}|{(item.X - page.Frame.Left) / page.Frame.Width:0.000}|{(item.Y - page.Frame.Bottom) / page.Frame.Height:0.000}"))
-                    .ToDictionary(group => group.Key, group => Math.Min(2, group.Count()), StringComparer.Ordinal);
-            }
-            return pages;
-        }
-
-        private static string InlineDrawingNumber(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text)) return null;
-            string line = text.Trim();
-            int colon = line.IndexOfAny(new[] { ':', '：' });
-            if (colon < 0) return null;
-            string key = line.Substring(0, colon).Trim();
-            if (key != "图号" && !key.Equals("Drawing No.", StringComparison.OrdinalIgnoreCase)
-                && !key.Equals("Drawing Number", StringComparison.OrdinalIgnoreCase)) return null;
-            string number = line.Substring(colon + 1).Trim();
-            return number.Length == 0 || number.Length > 80 || number.IndexOfAny(new[] {'\r', '\n'}) >= 0 ? null : number;
-        }
-
-        private static List<Candidate> FindCandidates(List<Page> before, List<Page> after, CancellationToken token)
-        {
-            var hits = before.Concat(after).SelectMany(page => page.Features.Keys)
-                .GroupBy(key => key).ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
-            double Weight(string key) => 1.0 / Math.Sqrt(hits[key]);
-            var sums = before.Concat(after).ToDictionary(page => page,
-                page => page.Features.Sum(feature => feature.Value * Weight(feature.Key)));
-            var candidates = new List<Candidate>();
-            foreach (Page a in before)
-                foreach (Page b in after)
-                {
-                    token.ThrowIfCancellationRequested();
-                    int common = 0;
-                    double shared = 0;
-                    foreach (var feature in a.Features)
-                    {
-                        if (!b.Features.TryGetValue(feature.Key, out int count)) continue;
-                        common++;
-                        shared += Math.Min(feature.Value, count) * Weight(feature.Key);
-                    }
-                    double score = sums[a] + sums[b] == 0 ? 0 : 2 * shared / (sums[a] + sums[b]);
-                    bool sameNumber = a.DrawingNumber != null && a.DrawingNumber == b.DrawingNumber;
-                    if (common >= 3 && score >= 0.50 || sameNumber)
-                        candidates.Add(new Candidate { Old = a, New = b, Score = score + (sameNumber ? 0.35 : 0),
-                            Common = common, SameNumber = sameNumber,
-                            ConflictingNumber = a.DrawingNumber != null && b.DrawingNumber != null && !sameNumber });
-                }
-            return candidates;
-        }
-
-        private static Candidate ClearBest(IEnumerable<Candidate> candidates)
-        {
-            Candidate[] ordered = candidates.OrderByDescending(candidate => candidate.Score).Take(2).ToArray();
-            if (ordered.Length == 0 || ordered[0].ConflictingNumber) return null;
-            return ordered.Length == 1 || ordered[0].Score - ordered[1].Score >= PairMargin ? ordered[0] : null;
-        }
 
         private static string SheetSizeTransition(Page before, Page after) =>
             (before.SheetSize ?? "未确认") + " → " + (after.SheetSize ?? "未确认");

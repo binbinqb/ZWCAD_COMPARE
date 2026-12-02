@@ -52,44 +52,73 @@ namespace DxfDiffPlugin
 
         public static DiffResult Compare(Document oldDoc, Document newDoc)
         {
-            var oldItems = ReadDrawing(oldDoc, CancellationToken.None, null, "Reading OLD...", 0, 25);
-            var newItems = ReadDrawing(newDoc, CancellationToken.None, null, "Reading NEW...", 25, 50);
-            return DrawingComparison.Analyze(oldItems, newItems, CancellationToken.None).Result(CancellationToken.None);
+            var oldItems = ReadDrawing(oldDoc, CancellationToken.None, null, "Reading OLD...", 0, 25, out var oldExtraction);
+            var newItems = ReadDrawing(newDoc, CancellationToken.None, null, "Reading NEW...", 25, 50, out var newExtraction);
+            return DrawingComparison.Analyze(oldItems, newItems, CancellationToken.None).Result(CancellationToken.None)
+                .WithExtraction(oldExtraction, newExtraction);
         }
 
         internal static List<EntitySnapshot> ReadDrawing(Document doc, CancellationToken token,
             IProgress<DiffProgressInfo> progress, string stage, int startPercent, int endPercent,
-            IDictionary<string, int> unsupported = null)
+            out ExtractionCoverage extraction)
         {
             token.ThrowIfCancellationRequested();
             using (doc.LockDocument())
-                return DiffEngine.CollectSnapshots(doc.Database, token, progress, stage, startPercent, endPercent, true, unsupported);
+                return DiffEngine.CollectSnapshots(doc.Database, token, progress, stage, startPercent, endPercent, out extraction, true);
         }
 
         internal static void ExportCoverageSnapshot(string path, Document oldDoc, Document newDoc)
         {
             if (!string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("Coverage snapshots must use the .json extension.", nameof(path));
-            var oldUnsupported = new SortedDictionary<string, int>(StringComparer.Ordinal);
-            var newUnsupported = new SortedDictionary<string, int>(StringComparer.Ordinal);
-            var oldItems = ReadDrawing(oldDoc, CancellationToken.None, null, "Reading OLD...", 0, 25, oldUnsupported);
-            var newItems = ReadDrawing(newDoc, CancellationToken.None, null, "Reading NEW...", 25, 50, newUnsupported);
+            var oldItems = ReadDrawing(oldDoc, CancellationToken.None, null, "Reading OLD...", 0, 25, out var oldExtraction);
+            var newItems = ReadDrawing(newDoc, CancellationToken.None, null, "Reading NEW...", 25, 50, out var newExtraction);
             var analysis = DrawingComparison.Analyze(oldItems, newItems, CancellationToken.None);
             CoverageSnapshot snapshot = analysis.BuildCoverageSnapshot(CancellationToken.None);
             snapshot.OldDrawing = Path.GetFileName(oldDoc.Name);
             snapshot.NewDrawing = Path.GetFileName(newDoc.Name);
             snapshot.EngineVersion = Commands.PluginVersion;
-            snapshot.OldUnsupported = oldUnsupported.ToDictionary(pair => pair.Key, pair => pair.Value);
-            snapshot.NewUnsupported = newUnsupported.ToDictionary(pair => pair.Key, pair => pair.Value);
+            snapshot.OldExtraction = oldExtraction;
+            snapshot.NewExtraction = newExtraction;
+            snapshot.OldUnsupported = oldExtraction.UnsupportedCounts();
+            snapshot.NewUnsupported = newExtraction.UnsupportedCounts();
             snapshot.OldEntities = oldItems.Select(RawSource).ToList();
             snapshot.NewEntities = newItems.Select(RawSource).ToList();
             using (var stream = File.Create(path))
                 CoverageSnapshot.Write(stream, snapshot);
         }
 
-        private static SourceEntity RawSource(EntitySnapshot item)
+        internal static void ExportRawComparisonSnapshot(string path, Document oldDoc, Document newDoc)
         {
-            return new SourceEntity
+            if (!string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Raw comparison snapshots must use the .json extension.", nameof(path));
+
+            var oldItems = ReadDrawing(oldDoc, CancellationToken.None, null, "Reading OLD...", 0, 25, out var oldExtraction);
+            var newItems = ReadDrawing(newDoc, CancellationToken.None, null, "Reading NEW...", 25, 50, out var newExtraction);
+            var snapshot = new RawComparisonSnapshot
+            {
+                EngineVersion = Commands.PluginVersion,
+                Old = RawDrawing(oldDoc, oldItems, oldExtraction),
+                New = RawDrawing(newDoc, newItems, newExtraction)
+            };
+            using (var stream = File.Create(path))
+                CoverageSnapshot.Write(stream, snapshot);
+        }
+
+        private static RawDrawingSnapshot RawDrawing(Document document, List<EntitySnapshot> items,
+            ExtractionCoverage extraction) => new RawDrawingSnapshot
+        {
+            Name = Path.GetFileName(document.Name),
+            Units = extraction.Units,
+            Extraction = extraction,
+            Entities = items.Select(item => RawSource(item, includeReplayFields: true)).ToList()
+        };
+
+        private static SourceEntity RawSource(EntitySnapshot item) => RawSource(item, includeReplayFields: false);
+
+        private static SourceEntity RawSource(EntitySnapshot item, bool includeReplayFields)
+        {
+            var source = new SourceEntity
             {
                 Handle = item.Handle, Kind = item.Kind, Layer = item.Layer,
                 BasePoint = new[] { item.X, item.Y, item.Z },
@@ -110,6 +139,20 @@ namespace DxfDiffPlugin
                 TableMerges = item.Table?.Cells?.Select(row => row.Select(cell => cell.Merge).ToArray()).ToArray(),
                 TableIssue = item.Table?.Issue
             };
+            if (includeReplayFields)
+            {
+                var min = item.Extents.MinPoint;
+                var max = item.Extents.MaxPoint;
+                source.Bounds = new[] { min.X, min.Y, min.Z, max.X, max.Y, max.Z };
+                source.IsRectangularOutline = item.IsRectangularOutline;
+                source.EmbeddedLabels = ((IFrameEntity)item).EmbeddedFrameText().ToList();
+                source.CoverageStyle = item.CoverageStyle;
+                source.BlockScaleX = item.BlockScale.X;
+                source.TextFormat = item.TextFormat;
+                source.Properties = item.Properties;
+                source.LayerDisplay = item.LayerDisplay;
+            }
+            return source;
         }
 
         public static void Clear(Document doc)

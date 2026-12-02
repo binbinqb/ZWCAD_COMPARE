@@ -3,13 +3,14 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using SmartCad.Coverage;
 
 namespace DxfDiffPlugin
 {
     internal static class DiffExport
     {
         public static void WriteCsv(string path, IEnumerable<DiffItem> items, string oldDrawing, string newDrawing,
-            string registration = null)
+            string registration = null, ExtractionCoverage oldExtraction = null, ExtractionCoverage newExtraction = null)
         {
             if (string.IsNullOrWhiteSpace(path))
             {
@@ -24,6 +25,8 @@ namespace DxfDiffPlugin
                 writer.WriteLine("New Drawing," + Escape(newDrawing));
                 if (!string.IsNullOrWhiteSpace(registration))
                     writer.WriteLine("Registration," + Escape(registration));
+                WriteExtraction(writer, "OLD", oldExtraction);
+                WriteExtraction(writer, "NEW", newExtraction);
                 writer.WriteLine();
                 writer.WriteLine(
                     string.Join(
@@ -95,6 +98,15 @@ namespace DxfDiffPlugin
                     index++;
                 }
             }
+        }
+
+        private static void WriteExtraction(StreamWriter writer, string side, ExtractionCoverage extraction)
+        {
+            if (extraction == null) return;
+            writer.WriteLine("Extraction," + side + "," + Escape(extraction.Describe(side)));
+            foreach (var issue in extraction.Issues)
+                writer.WriteLine(string.Join(",", "Extraction Issue", side, Escape(issue.Status),
+                    Escape(issue.Kind), Escape(issue.Handle), Escape(issue.Space), Escape(issue.Reason)));
         }
 
         public static string BuildDefaultFileName(string oldDrawing, string newDrawing)

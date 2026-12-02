@@ -1,3 +1,4 @@
+using SmartCad.Coverage;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -27,7 +28,8 @@ namespace DxfDiffPlugin
         DimensionStyle = 4096,
         DimensionPlacement = 8192,
         TableContent = 16384,
-        TableStructure = 32768
+        TableStructure = 32768,
+        Properties = 65536
     }
 
     internal sealed class DiffItem
@@ -75,6 +77,7 @@ namespace DxfDiffPlugin
                 if (Aspects.HasFlag(DiffAspect.DimensionPlacement)) fields.Add("标注排版");
                 if (Aspects.HasFlag(DiffAspect.TableContent)) fields.Add("单元格内容");
                 if (Aspects.HasFlag(DiffAspect.TableStructure)) fields.Add("表格结构");
+                if (Aspects.HasFlag(DiffAspect.Properties)) fields.Add("实体属性");
                 return string.Join("、", fields);
             }
         }
@@ -100,7 +103,7 @@ namespace DxfDiffPlugin
         }
     }
 
-    internal sealed class EntitySnapshot
+    internal sealed class EntitySnapshot : IFrameEntity, IRegistrationEntity
     {
         public ObjectId EntityId { get; set; }
         public string Handle { get; set; }
@@ -116,6 +119,8 @@ namespace DxfDiffPlugin
         public bool IsRectangularOutline { get; set; }
         public string Shape { get; set; }
         public string CoverageStyle { get; set; }
+        internal Dictionary<string, string> Properties { get; set; }
+        internal Dictionary<string, string> LayerDisplay { get; set; }
         public double Radius { get; set; }
         public double StartAngle { get; set; }
         public double Sweep { get; set; }
@@ -145,19 +150,54 @@ namespace DxfDiffPlugin
         public (double X, double Y, double Z) BlockScale { get; set; }
         public int Units { get; set; }
 
+        double IRegistrationEntity.BlockScaleX => BlockScale.X;
+        bool IRegistrationEntity.CanAnchorRegistration => CanAnchorRegistration;
+
+        FrameBounds IFrameEntity.FrameBounds
+        {
+            get
+            {
+                var min = Extents.MinPoint;
+                var max = Extents.MaxPoint;
+                return new FrameBounds(min.X, min.Y, min.Z, max.X, max.Y, max.Z);
+            }
+        }
+
+        string IFrameEntity.FrameText => IsText ? TextValue : null;
+
+        IEnumerable<FrameLabel> IFrameEntity.EmbeddedFrameText()
+        {
+            if (ExpandedBlock != null)
+                foreach (var member in ExpandedBlock)
+                    if (member.IsText) yield return MakeFrameLabel(member.TextValue, member.Extents);
+            if (Table?.Cells != null)
+                foreach (var cell in Table.Cells.SelectMany(row => row))
+                    if (cell?.Bounds is Extents3d bounds) yield return MakeFrameLabel(cell.Text, bounds);
+        }
+
+        private static FrameLabel MakeFrameLabel(string text, Extents3d bounds)
+        {
+            var min = bounds.MinPoint;
+            var max = bounds.MaxPoint;
+            return new FrameLabel { Text = text, Bounds = new[] { min.X, min.Y, min.Z, max.X, max.Y, max.Z } };
+        }
+
         internal EntitySnapshot Copy() => (EntitySnapshot)MemberwiseClone();
     }
 
     internal readonly struct DiffResult
     {
         public DiffResult(List<DiffItem> items, int oldSignatureCount, int newSignatureCount, string registration = null,
-            bool registrationPending = false)
+            bool registrationPending = false, ExtractionCoverage oldExtraction = null,
+            ExtractionCoverage newExtraction = null)
         {
             Items = items ?? new List<DiffItem>();
             OldSignatureCount = oldSignatureCount;
             NewSignatureCount = newSignatureCount;
             Registration = registration;
             RegistrationPending = registrationPending;
+            OldExtraction = oldExtraction;
+            NewExtraction = newExtraction;
         }
 
         public List<DiffItem> Items { get; }
@@ -165,6 +205,12 @@ namespace DxfDiffPlugin
         public int NewSignatureCount { get; }
         public string Registration { get; }
         public bool RegistrationPending { get; }
+        public ExtractionCoverage OldExtraction { get; }
+        public ExtractionCoverage NewExtraction { get; }
+        public string ExtractionSummary => OldExtraction?.Describe("旧图") + NewExtraction?.Describe("新图");
+
+        internal DiffResult WithExtraction(ExtractionCoverage oldExtraction, ExtractionCoverage newExtraction) =>
+            new DiffResult(Items, OldSignatureCount, NewSignatureCount, Registration, RegistrationPending, oldExtraction, newExtraction);
         public int HighlightedCount
         {
             get
@@ -230,8 +276,8 @@ namespace DxfDiffPlugin
 
     internal static class DiffEngine
     {
-        private const double PointTolerance = 0.001;
-        private const double AngleTolerance = 0.01;
+        private const double PointTolerance = TolerancePolicy.CoordinateSignatureStep;
+        private const double AngleTolerance = TolerancePolicy.AngleSignatureStepRadians;
 
         public static DiffResult BuildDiff(Database oldDb, Database newDb)
         {
@@ -251,7 +297,7 @@ namespace DxfDiffPlugin
                 progress,
                 "Collecting OLD snapshots...",
                 0,
-                35
+                35, out var oldExtraction
             );
             List<EntitySnapshot> newSnapshots = CollectSnapshots(
                 newDb,
@@ -259,7 +305,7 @@ namespace DxfDiffPlugin
                 progress,
                 "Collecting NEW snapshots...",
                 35,
-                70
+                70, out var newExtraction
             );
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -304,7 +350,8 @@ namespace DxfDiffPlugin
                 89
             );
             ReportProgress(progress, "Diff core finished.", 89);
-            return new DiffResult(items, oldSnapshots.Count, newSnapshots.Count);
+            return new DiffResult(items, oldSnapshots.Count, newSnapshots.Count,
+                oldExtraction: oldExtraction, newExtraction: newExtraction);
         }
 
         public static UserLayerTextCheckResult CheckUserLayerTwinText(Database db)
@@ -369,10 +416,11 @@ namespace DxfDiffPlugin
             string stage,
             int phaseStartPercent,
             int phaseEndPercent,
-            bool includeAlignment = false,
-            IDictionary<string, int> unsupported = null)
+            out ExtractionCoverage extraction,
+            bool includeAlignment = false)
         {
             List<EntitySnapshot> items = new List<EntitySnapshot>();
+            extraction = new ExtractionCoverage { Units = includeAlignment ? (int)db.Insunits : 0 };
 
             using (Transaction tr = db.TransactionManager.StartTransaction())
             {
@@ -385,8 +433,10 @@ namespace DxfDiffPlugin
                 }
 
                 var styles = new Dictionary<ObjectId, string>();
+                var layerDisplay = new Dictionary<ObjectId, Dictionary<string, string>>();
                 var blocks = includeAlignment ? new BlockSnapshotReader(tr, styles, cancellationToken) : null;
                 int total = ids.Count;
+                extraction.Total = total;
                 if (total == 0)
                 {
                     ReportProgress(progress, stage, phaseEndPercent);
@@ -401,52 +451,86 @@ namespace DxfDiffPlugin
                     }
 
                     ObjectId id = ids[i];
-                    Entity entity = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                    if (entity == null)
+                    string kind = "Unknown";
+                    string handle = null;
+                    try
                     {
-                        continue;
-                    }
-
-                    string signature = BuildSignature(entity);
-                    if (includeAlignment && entity is Table table)
-                        signature = "TABLE|" + table.Handle;
-                    else if (includeAlignment && entity is BlockReference block)
-                    {
-                        signature = "INSERT|" + SafeLayer(block.Layer) + "|" + block.Name + "|" + FormatPoint(block.Position);
-                    }
-                    else if (includeAlignment && entity is Arc arc && IsWorldXY(arc.Normal))
-                        signature = "ARC|" + entity.Handle;
-                    else if (includeAlignment && entity is Circle circle && IsWorldXY(circle.Normal))
-                        signature = "CIRCLE|" + entity.Handle;
-                    else if (includeAlignment && entity is Dimension dimension
-                        && (dimension is AlignedDimension || dimension is RotatedDimension)
-                        && dimension.Normal.Z > 0 && IsWorldXY(dimension.Normal))
-                        signature = "DIMENSION|" + entity.Handle;
-                    if (string.IsNullOrEmpty(signature))
-                    {
-                        if (unsupported != null)
+                        handle = id.Handle.ToString();
+                        Entity entity = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                        if (entity == null)
                         {
-                            string kind = entity.GetType().Name;
-                            unsupported.TryGetValue(kind, out int count);
-                            unsupported[kind] = count + 1;
+                            extraction.Add("Unsupported", kind, handle, "对象不是 Entity。");
+                            continue;
                         }
-                        continue;
-                    }
+                        kind = entity.GetType().Name;
+                        handle = entity.Handle.ToString();
 
-                    EntitySnapshot snapshot = BuildSnapshot(entity, signature);
-                    if (includeAlignment)
-                    {
-                        if (entity is Table nativeTable)
-                            NativeTableData.Read(snapshot, nativeTable, cancellationToken);
-                        else if (entity is Dimension linear)
-                            LinearDimensionData.Read(snapshot, linear, tr);
-                        else
-                            PopulateAlignment(snapshot, entity, tr, styles);
-                        if (entity is BlockReference reference && !(entity is Table))
-                            blocks.Fill(snapshot, reference);
-                        snapshot.Units = (int)db.Insunits;
+                        string signature = BuildSignature(entity);
+                        if (includeAlignment && entity is Table table)
+                            signature = "TABLE|" + table.Handle;
+                        else if (includeAlignment && entity is BlockReference block)
+                        {
+                            signature = "INSERT|" + SafeLayer(block.Layer) + "|" + block.Name + "|" + FormatPoint(block.Position);
+                        }
+                        else if (includeAlignment && entity is Arc arc && IsWorldXY(arc.Normal))
+                            signature = "ARC|" + entity.Handle;
+                        else if (includeAlignment && entity is Circle circle && IsWorldXY(circle.Normal))
+                            signature = "CIRCLE|" + entity.Handle;
+                        else if (includeAlignment && entity is Dimension dimension
+                            && (dimension is AlignedDimension || dimension is RotatedDimension)
+                            && dimension.Normal.Z > 0 && IsWorldXY(dimension.Normal))
+                            signature = "DIMENSION|" + entity.Handle;
+                        if (string.IsNullOrEmpty(signature))
+                        {
+                            extraction.Add("Unsupported", kind, handle, "当前提取器没有适用的比较规则。");
+                            continue;
+                        }
+
+                        string propertyIssue = null;
+                        EntitySnapshot snapshot = BuildSnapshot(entity, signature);
+                        if (includeAlignment)
+                        {
+                            if (entity is Table nativeTable)
+                                NativeTableData.Read(snapshot, nativeTable, cancellationToken);
+                            else if (entity is Dimension linear)
+                                LinearDimensionData.Read(snapshot, linear, tr);
+                            else
+                                PopulateAlignment(snapshot, entity, tr, styles);
+                            if (entity is BlockReference reference && !(entity is Table))
+                                blocks.Fill(snapshot, reference);
+                            snapshot.Units = extraction.Units;
+                            try
+                            {
+                                snapshot.Properties = ReadProperties(entity);
+                                if (!layerDisplay.TryGetValue(entity.LayerId, out var display))
+                                {
+                                    var layer = (LayerTableRecord)tr.GetObject(entity.LayerId, OpenMode.ForRead);
+                                    display = ReadLayerDisplay(layer, tr);
+                                    layerDisplay.Add(entity.LayerId, display);
+                                }
+                                snapshot.LayerDisplay = display;
+                            }
+                            catch (ZwSoft.ZwCAD.Runtime.Exception ex)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                propertyIssue = "实体或图层属性读取不完整：" + ex.Message;
+                            }
+                        }
+                        string partial = snapshot.Table?.Issue ?? snapshot.BlockIssue ?? snapshot.BlockExpansionIssue;
+                        if (partial == null && snapshot.BlockContent?.Diagnostics.Length > 0)
+                            partial = string.Join("；", snapshot.BlockContent.Diagnostics);
+                        if (partial == null && snapshot.Dimension != null && !snapshot.Dimension.NativeMeasurement.HasValue)
+                            partial = "无法读取标注实测值。";
+                        partial = partial ?? propertyIssue;
+                        if (!string.IsNullOrEmpty(partial))
+                            extraction.Add("Partial", kind, handle, partial);
+                        items.Add(snapshot);
                     }
-                    items.Add(snapshot);
+                    catch (ZwSoft.ZwCAD.Runtime.Exception ex)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        extraction.Add("ReadFailed", kind, handle, ex.Message);
+                    }
                 }
 
                 tr.Commit();
@@ -952,7 +1036,7 @@ namespace DxfDiffPlugin
                     straight &= bulge == 0 && polyline.GetStartWidthAt(i) == 0 && polyline.GetEndWidthAt(i) == 0;
                     snapshot.Vertices[i] = (point.X, point.Y, point.Z, bulge);
                     Vector3d relative = point - origin;
-                    vertices.Add(FormatPoint(relative.X, relative.Y, relative.Z) + ":" + FormatDouble(bulge, AngleTolerance));
+                    vertices.Add(FormatPoint(relative.X, relative.Y, relative.Z) + ":" + FormatDouble(bulge, TolerancePolicy.BulgeSignatureStep));
                 }
                 if (straight) snapshot.CoverageStyle = CoverageStyleFor(polyline);
                 snapshot.Shape = (polyline.Closed ? "C:" : "O:") + string.Join(";", vertices);
@@ -1269,7 +1353,7 @@ namespace DxfDiffPlugin
                 {
                     Point2d pt = polyline.GetPoint2dAt(i);
                     double bulge = polyline.GetBulgeAt(i);
-                    vertices.Add(FormatPoint(pt.X, pt.Y, 0.0) + "|" + FormatDouble(bulge, AngleTolerance));
+                    vertices.Add(FormatPoint(pt.X, pt.Y, 0.0) + "|" + FormatDouble(bulge, TolerancePolicy.BulgeSignatureStep));
                 }
                 return "LWPOLYLINE|" + SafeLayer(entity.Layer) + "|" + (polyline.Closed ? "C" : "O") + "|" + string.Join(";", vertices);
             }
@@ -1331,6 +1415,49 @@ namespace DxfDiffPlugin
             PopulateAlignment(snapshot, entity, transaction, styles);
             return snapshot;
         }
+
+        private static Dictionary<string, string> ReadProperties(Entity entity)
+        {
+            var fields = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["图层"] = SafeLayer(entity.Layer),
+                ["原始颜色"] = ColorValue(entity.Color),
+                ["原始线型"] = entity.Linetype,
+                ["线型比例"] = FormattableString.Invariant($"{entity.LinetypeScale:R}"),
+                ["原始线宽"] = entity.LineWeight.ToString(),
+                ["原始透明度"] = TransparencyValue(entity.Transparency),
+                ["可见"] = entity.Visible.ToString()
+            };
+            double? thickness = entity is Line line ? line.Thickness
+                : entity is Arc arc ? arc.Thickness
+                : entity is Circle circle ? circle.Thickness
+                : entity is Polyline polyline ? polyline.Thickness : (double?)null;
+            if (thickness.HasValue)
+                fields["厚度"] = FormattableString.Invariant($"{thickness.Value:R}");
+            return fields;
+        }
+
+        private static Dictionary<string, string> ReadLayerDisplay(LayerTableRecord layer, Transaction transaction)
+        {
+            var linetype = (LinetypeTableRecord)transaction.GetObject(layer.LinetypeObjectId, OpenMode.ForRead);
+            return new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["图层颜色"] = ColorValue(layer.Color),
+                ["图层线型"] = linetype.Name,
+                ["图层线宽"] = layer.LineWeight.ToString(),
+                ["图层透明度"] = TransparencyValue(layer.Transparency),
+                ["图层关闭"] = layer.IsOff.ToString(),
+                ["图层冻结"] = layer.IsFrozen.ToString()
+            };
+        }
+
+        private static string ColorValue(ZwSoft.ZwCAD.Colors.Color color) =>
+            color.IsByLayer ? "ByLayer" : color.IsByBlock ? "ByBlock"
+            : FormattableString.Invariant($"{color.ColorMethod} {color.ColorIndex} ({color.Red},{color.Green},{color.Blue})");
+
+        private static string TransparencyValue(ZwSoft.ZwCAD.Colors.Transparency value) =>
+            value.IsByLayer ? "ByLayer" : value.IsByBlock ? "ByBlock"
+            : FormattableString.Invariant($"{value.Alpha}");
 
         internal static string CoverageStyleFor(Entity entity)
         {

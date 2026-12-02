@@ -230,3 +230,21 @@ difference rows show their scope in the **图框** column and the CSV
 range in the OLD drawing. Objects outside the recognized borders are
 compared in original coordinates. Page scope is carried into line and arc
 coverage snapshots.
+
+### Inspect an unregistered drawing pair
+
+In ZWCAD, open both drawings, activate NEW and run DXFCOMPARESNAPSHOT. Select OLD and save the local JSON file. The raw pair includes original coordinates, units, model-space extraction diagnostics and available entity properties.
+
+~~~powershell
+dotnet run --project CoverageReplay/CoverageReplay.csproj -c Release -- --inspect-raw pair.json
+~~~
+
+This command validates the raw format and reports the captured scope, recognized frames, title-block sheet sizes, and entities outside or without a unique frame. For multi-frame drawings it also lists mutually accepted page matches and eligible frame-origin offset candidates. Raw pairs exported before embedded title text was captured may contain less evidence for sheet-size detection. Full registration and difference replay from the raw pair is pending. Use DXFSNAPSHOT and the existing CoverageReplay invocation to replay geometry coverage.
+
+### Verify an explicit coordinate transform offline
+
+~~~powershell
+dotnet run --project CoverageReplay/CoverageReplay.csproj -c Release -- --project-old pair.json 90 2 10 20 30
+~~~
+
+The arguments are rotation in degrees, positive uniform scale, and X/Y/Z offsets in destination drawing units. The command displays projected OLD entity base points using the same coordinate formula as the plugin.

@@ -50,6 +50,7 @@ namespace DxfDiffPlugin
                 DiffResult result = DiffSession.Compare(oldDoc, newDoc);
                 int highlighted = DiffSession.ApplyHighlight(newDoc, result);
                 ed.WriteMessage("\n" + result.Registration);
+                ed.WriteMessage("\n" + result.ExtractionSummary);
                 ed.WriteMessage(
                     "\nDXFDIFF finished. Total diffs={0}, highlighted in NEW={1}, removed(OLD-only)={2}. OLD={3} NEW={4}",
                     result.TotalDiffCount,
@@ -150,7 +151,8 @@ namespace DxfDiffPlugin
                         return;
                     }
 
-                    DiffExport.WriteCsv(dialog.FileName, result.Items, oldDoc.Name, newDoc.Name, result.Registration);
+                    DiffExport.WriteCsv(dialog.FileName, result.Items, oldDoc.Name, newDoc.Name, result.Registration,
+                        result.OldExtraction, result.NewExtraction);
                     ed.WriteMessage(
                         "\nDXFDIFFEXPORT finished. Exported {0} diff items to {1}",
                         result.TotalDiffCount,
@@ -165,8 +167,14 @@ namespace DxfDiffPlugin
         }
 
         [CommandMethod("DXFSNAPSHOT", CommandFlags.Session)]
-        public static void DxfSnapshot()
+        public static void DxfSnapshot() => SaveSnapshot(false);
+
+        [CommandMethod("DXFCOMPARESNAPSHOT", CommandFlags.Session)]
+        public static void DxfCompareSnapshot() => SaveSnapshot(true);
+
+        private static void SaveSnapshot(bool raw)
         {
+            string command = raw ? "DXFCOMPARESNAPSHOT" : "DXFSNAPSHOT";
             Document newDoc = Application.DocumentManager.MdiActiveDocument;
             if (newDoc == null) return;
             if (Application.DocumentManager.Count < 2)
@@ -180,7 +188,7 @@ namespace DxfDiffPlugin
             {
                 using (var dialog = new SaveFileDialog
                 {
-                    Title = "导出几何对比回放快照",
+                    Title = raw ? "导出未配准对比快照" : "导出几何对比回放快照",
                     Filter = "回放快照 (*.json)|*.json",
                     FileName = Path.ChangeExtension(DiffExport.BuildDefaultFileName(oldDoc.Name, newDoc.Name), "json"),
                     DefaultExt = "json",
@@ -189,13 +197,16 @@ namespace DxfDiffPlugin
                 })
                 {
                     if (dialog.ShowDialog() != DialogResult.OK) return;
-                    DiffSession.ExportCoverageSnapshot(dialog.FileName, oldDoc, newDoc);
-                    newDoc.Editor.WriteMessage("\nCoverage snapshot saved: " + dialog.FileName);
+                    if (raw)
+                        DiffSession.ExportRawComparisonSnapshot(dialog.FileName, oldDoc, newDoc);
+                    else
+                        DiffSession.ExportCoverageSnapshot(dialog.FileName, oldDoc, newDoc);
+                    newDoc.Editor.WriteMessage("\n" + command + " saved: " + dialog.FileName);
                 }
             }
             catch (System.Exception ex)
             {
-                newDoc.Editor.WriteMessage("\nDXFSNAPSHOT failed: " + ex.Message);
+                newDoc.Editor.WriteMessage("\n" + command + " failed: " + ex.Message);
             }
         }
 

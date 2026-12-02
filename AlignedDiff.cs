@@ -21,8 +21,8 @@ namespace DxfDiffPlugin
 
     internal sealed class AlignedDiff
     {
-        private const double PositionTolerance = 0.002;
-        private const double OffsetResolution = 0.01;
+        private const double PositionTolerance = TolerancePolicy.Position;
+        private const double OffsetResolution = TolerancePolicy.OffsetBucket;
         private readonly List<EntitySnapshot> _old;
         private readonly List<EntitySnapshot> _new;
         private readonly int[] _registrationIds;
@@ -363,7 +363,7 @@ namespace DxfDiffPlugin
                 {
                     token.ThrowIfCancellationRequested();
                     if (!_pairs.ContainsKey(anchor.Key) && !_usedOld.Contains(anchor.Value)
-                        && Offset(_old[anchor.Value], _new[anchor.Key]).Length <= PositionTolerance)
+                        && SameExactGeometry(_old[anchor.Value], _new[anchor.Key], default))
                     {
                         Pair(anchor.Key, anchor.Value);
                         _fixedInWorld.Add(anchor.Key);
@@ -380,7 +380,7 @@ namespace DxfDiffPlugin
                         || !oldHandles.TryGetValue(item.Handle, out int oldId) || _usedOld.Contains(oldId))
                         continue;
                     EntitySnapshot original = _originalOld[oldId];
-                    if (ShapeKey(original).Equals(ShapeKey(item)) && Offset(original, item).Length <= PositionTolerance)
+                    if (SameExactGeometry(original, item, default))
                     {
                         Pair(id, oldId);
                         _fixedInWorld.Add(id);
@@ -413,6 +413,7 @@ namespace DxfDiffPlugin
                 }
             }
 
+            MatchAcrossLayers(token);
             MatchEditedLines(oldHandles, token);
             MatchEditedBlocks(oldHandles, token);
             MatchDimensions(oldHandles, token);
@@ -430,6 +431,57 @@ namespace DxfDiffPlugin
                     Pair(entry.NewId, oldId, BestGroup(entry.NewId, oldId));
                 }
             }
+        }
+
+        private void MatchAcrossLayers(CancellationToken token)
+        {
+            var candidates = new List<(int NewId, int OldId)>();
+            var competingOld = new HashSet<int>();
+            for (int id = 0; id < _new.Count; id++)
+            {
+                token.ThrowIfCancellationRequested();
+                EntitySnapshot current = _new[id];
+                if (_pairs.ContainsKey(id) || current.Kind != "LINE" && current.Kind != "ARC" && current.Kind != "CIRCLE")
+                    continue;
+
+                int oldId = -1;
+                bool ambiguous = false;
+                foreach (int index in Nearby(current.X - _global.X, current.Y - _global.Y, PositionTolerance))
+                {
+                    EntitySnapshot previous = _old[index];
+                    if (previous.Kind != current.Kind || !SameGeometryAcrossLayers(previous, current))
+                        continue;
+                    if (oldId >= 0)
+                    {
+                        competingOld.Add(oldId);
+                        competingOld.Add(index);
+                        ambiguous = true;
+                    }
+                    else oldId = index;
+                }
+
+                if (!ambiguous && oldId >= 0 && !_usedOld.Contains(oldId)
+                    && !string.Equals(_old[oldId].Layer, current.Layer, StringComparison.OrdinalIgnoreCase))
+                    candidates.Add((id, oldId));
+            }
+
+            foreach (var group in candidates.GroupBy(pair => pair.OldId))
+                if (!competingOld.Contains(group.Key) && group.Count() == 1)
+                    Pair(group.Single().NewId, group.Key);
+        }
+
+        private bool SameGeometryAcrossLayers(EntitySnapshot before, EntitySnapshot after)
+        {
+            Shift startResidual = Subtract(Offset(before, after), _global);
+            if (startResidual.Length > PositionTolerance) return false;
+            if (after.Kind != "LINE")
+                return before.Radius > 0 && after.Radius > 0 && SameCircularGeometry(before, after);
+            var beforeVector = new Shift(before.LineDx, before.LineDy, before.LineDz);
+            var afterVector = new Shift(after.LineDx, after.LineDy, after.LineDz);
+            return beforeVector.Length > PositionTolerance && afterVector.Length > PositionTolerance
+                && TolerancePolicy.SameLineVector(before.LineDx, before.LineDy, before.LineDz,
+                    after.LineDx, after.LineDy, after.LineDz)
+                && Subtract(startResidual, Subtract(beforeVector, afterVector)).Length <= PositionTolerance;
         }
 
         private void MatchTables(Dictionary<string, int> oldHandles, CancellationToken token)
@@ -635,7 +687,8 @@ namespace DxfDiffPlugin
                     continue;
                 }
                 EntitySnapshot before = _old[oldId];
-                if (before.Kind != "LINE" || before.Shape == after.Shape ||
+                if (before.Kind != "LINE" || TolerancePolicy.SameLineVector(before.LineDx, before.LineDy, before.LineDz,
+                    after.LineDx, after.LineDy, after.LineDz) ||
                     !string.Equals(before.Layer, after.Layer, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -721,16 +774,55 @@ namespace DxfDiffPlugin
         {
             EntitySnapshot item = _new[id];
             if (!item.CanAnchorRegistration) return null;
-            var key = ShapeKey(item);
             return Nearby(item.X - shift.X, item.Y - shift.Y, PositionTolerance)
-                .Where(oldId => !used.Contains(oldId) && ShapeKey(_old[oldId]).Equals(key))
-                .Where(oldId => item.Radius == 0 || SameCircularGeometry(_old[oldId], item))
+                .Where(oldId => !used.Contains(oldId) && SameExactGeometry(_old[oldId], item, shift))
                 .Where(oldId => !unchangedOnly || !item.IsText || TextAttributesEqual(_old[oldId], item))
                 .Select(oldId => (Id: oldId, Distance: Subtract(Offset(_old[oldId], item), shift).Length))
-                .Where(candidate => candidate.Distance <= PositionTolerance)
                 .OrderBy(candidate => candidate.Distance)
                 .ThenByDescending(candidate => _old[candidate.Id].Handle == item.Handle)
                 .Select(candidate => (int?)candidate.Id).FirstOrDefault();
+        }
+
+        private static bool SameExactGeometry(EntitySnapshot before, EntitySnapshot after, Shift shift)
+        {
+            if (before.Kind != after.Kind || !string.Equals(before.Layer, after.Layer, StringComparison.OrdinalIgnoreCase))
+                return false;
+            Shift residual = Subtract(Offset(before, after), shift);
+            if (!TolerancePolicy.WithinVector(residual.X, residual.Y, residual.Z, PositionTolerance))
+                return false;
+
+            if (after.Kind == "LINE")
+                return TolerancePolicy.SameLineVector(before.LineDx, before.LineDy, before.LineDz,
+                    after.LineDx, after.LineDy, after.LineDz);
+            if (after.Kind == "ARC" || after.Kind == "CIRCLE")
+                return before.Radius > 0 && after.Radius > 0 && SameCircularGeometry(before, after);
+
+            if (before.Vertices == null || after.Vertices == null)
+                return string.Equals(before.Shape, after.Shape, StringComparison.Ordinal);
+            if (before.Closed != after.Closed || before.Vertices.Length != after.Vertices.Length)
+                return false;
+            if (before.IsRectangularOutline && after.IsRectangularOutline
+                && before.Vertices.All(vertex => vertex.Bulge == 0) && after.Vertices.All(vertex => vertex.Bulge == 0))
+            {
+                return TolerancePolicy.WithinVector(
+                    (after.Vertices.Max(v => v.X) - after.X) - (before.Vertices.Max(v => v.X) - before.X),
+                    (after.Vertices.Max(v => v.Y) - after.Y) - (before.Vertices.Max(v => v.Y) - before.Y),
+                    (after.Vertices.Max(v => v.Z) - after.Z) - (before.Vertices.Max(v => v.Z) - before.Z),
+                    TolerancePolicy.ShapeLength);
+            }
+
+            for (int i = 0; i < before.Vertices.Length; i++)
+            {
+                var a = before.Vertices[i];
+                var b = after.Vertices[i];
+                if ((before.Closed || i < before.Vertices.Length - 1) && a.Bulge != b.Bulge)
+                    return false;
+                if (!TolerancePolicy.WithinVector((b.X - after.X) - (a.X - before.X),
+                    (b.Y - after.Y) - (a.Y - before.Y), (b.Z - after.Z) - (a.Z - before.Z),
+                    TolerancePolicy.ShapeLength))
+                    return false;
+            }
+            return true;
         }
 
         private static bool SameCircularGeometry(EntitySnapshot before, EntitySnapshot after)
@@ -738,7 +830,7 @@ namespace DxfDiffPlugin
             double angle = Math.Abs(DrawingSimilarity.AngleDifference(before.StartAngle, after.StartAngle));
             double sweep = Math.Abs(before.Sweep - after.Sweep);
             double radius = Math.Max(before.Radius, after.Radius);
-            return Math.Abs(before.Radius - after.Radius) + radius * Math.Max(angle, sweep) <= PositionTolerance;
+            return Math.Abs(before.Radius - after.Radius) + radius * Math.Max(angle, sweep) <= TolerancePolicy.CircularGeometry;
         }
 
         private static bool TextAttributesEqual(EntitySnapshot before, EntitySnapshot after)
@@ -957,7 +1049,7 @@ namespace DxfDiffPlugin
         {
             var snapshot = new CoverageSnapshot
             {
-                Tolerance = PositionTolerance,
+                Tolerance = TolerancePolicy.Coverage,
                 OldUnits = (_originalOld ?? _old).FirstOrDefault()?.Units ?? 0,
                 NewUnits = _new.FirstOrDefault()?.Units ?? 0,
                 Registration = RegistrationDescription()
@@ -1109,6 +1201,27 @@ namespace DxfDiffPlugin
             items.AddRange(BlockRepresentation.Compare(_old, _new, unavailableOld, unavailableNew,
                 (_global.X, _global.Y, _global.Z), PositionTolerance, token));
             items.AddRange(BlockDifferences.Compare(_pairs.Select(pair => (_old[pair.Value], _new[pair.Key])), token));
+            foreach (var layer in _pairs.GroupBy(pair => _new[pair.Key].Layer, StringComparer.OrdinalIgnoreCase))
+            {
+                var membersOnLayer = layer.Where(pair => string.Equals(_old[pair.Value].Layer, layer.Key, StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(pair => _new[pair.Key].Handle, StringComparer.Ordinal).ToArray();
+                var known = membersOnLayer.Where(pair =>
+                    _old[pair.Value].LayerDisplay != null && _new[pair.Key].LayerDisplay != null).Take(1).ToArray();
+                if (known.Length == 0) continue;
+                var representative = known[0];
+                var changes = PropertyComparer.Describe(_old[representative.Value].LayerDisplay,
+                    _new[representative.Key].LayerDisplay).ToArray();
+                if (changes.Length == 0) continue;
+
+                var row = DiffEngine.BuildDiffItem(_new[representative.Key]);
+                row.ChangeType = "Changed";
+                row.Aspects = DiffAspect.Properties;
+                row.Summary = "图层显示属性变化";
+                row.Remark = string.Join(" | ", changes);
+                row.OldSources = string.Join(";", membersOnLayer.Select(pair => _old[pair.Value].Handle));
+                row.NewSources = string.Join(";", membersOnLayer.Select(pair => _new[pair.Key].Handle));
+                items.Add(row);
+            }
             var pending = ReviewCases(token).ToDictionary(entry => entry.NewId);
             var pendingOld = new HashSet<int>(pending.Values.SelectMany(entry => entry.OldIds));
             for (int id = 0; id < _new.Count; id++)
@@ -1145,12 +1258,13 @@ namespace DxfDiffPlugin
                     continue;
                 }
 
-                if (_editedLines.Contains(id) && coveredAdded.Contains(id) && coveredRemoved.Contains(oldId))
-                    continue;
+                bool lengthHandledByCoverage = _editedLines.Contains(id)
+                    && coveredAdded.Contains(id) && coveredRemoved.Contains(oldId);
                 bool fixedInWorld = _fixedInWorld.Contains(id);
                 EntitySnapshot before = fixedInWorld && _originalOld != null ? _originalOld[oldId] : _old[oldId];
                 var differences = new List<string>();
-                DiffAspect aspects = DiffAspect.None;
+                differences.AddRange(PropertyComparer.Describe(before.Properties, after.Properties));
+                DiffAspect aspects = differences.Count == 0 ? DiffAspect.None : DiffAspect.Properties;
                 bool inGroup = _groupByNew.TryGetValue(id, out MoveGroup group);
                 Shift baseline = fixedInWorld ? default : inGroup ? group.Offset : _global;
                 Shift residual = Subtract(Offset(before, after), baseline);
@@ -1168,16 +1282,16 @@ namespace DxfDiffPlugin
                         items.Add(moved);
                     }
                     items.AddRange(TableDifferences.Compare(before, after, token));
-                    continue;
+                    if (differences.Count == 0) continue;
                 }
-                if (_editedLines.Contains(id))
+                if (_editedLines.Contains(id) && !lengthHandledByCoverage)
                 {
                     aspects |= DiffAspect.Length;
                     double oldLength = new Shift(before.LineDx, before.LineDy, before.LineDz).Length;
                     double newLength = new Shift(after.LineDx, after.LineDy, after.LineDz).Length;
                     differences.Add(FormattableString.Invariant($"Line length: {oldLength:0.###} -> {newLength:0.###}"));
                 }
-                else if (after.Dimension == null && residual.Length > (inGroup ? OffsetResolution : PositionTolerance))
+                else if (!lengthHandledByCoverage && after.Table == null && after.Dimension == null && residual.Length > (inGroup ? OffsetResolution : PositionTolerance))
                 {
                     aspects |= DiffAspect.Position;
                     differences.Add("Additional move " + residual.Describe());
@@ -1230,7 +1344,7 @@ namespace DxfDiffPlugin
                 if (inGroup) differences.Add("Region move " + Subtract(group.Offset, _global).Describe());
                 if (suggested && !string.IsNullOrWhiteSpace(reason)) differences.Add("AI: " + reason);
                 changed.Remark = string.Join(" | ", differences);
-                if (after.Kind == "INSERT" || after.Dimension != null)
+                if (after.Kind == "INSERT" || after.Dimension != null || aspects.HasFlag(DiffAspect.Properties))
                 {
                     changed.OldSources = before.Handle;
                     changed.NewSources = after.Handle;
